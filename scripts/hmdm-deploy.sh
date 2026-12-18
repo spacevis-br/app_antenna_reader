@@ -6,6 +6,9 @@
 #   HMDM_URL=... HMDM_LOGIN=... HMDM_PASSWORD=... \
 #   HMDM_APP_ID=100 HMDM_CONFIG_ID=4 scripts/hmdm-deploy.sh app.apk
 #
+# HMDM_PILOT=1: só cadastra a versão no app, SEM ligar em configuração nenhuma.
+# Nenhum aparelho recebe; quem libera é o painel (aparelho a aparelho).
+#
 # Idempotente: rodar de novo com o mesmo APK reaproveita a versão já criada.
 #
 # NUNCA trocar para PUT /rest/private/configurations: ele substitui a lista
@@ -13,7 +16,9 @@
 set -euo pipefail
 
 APK="${1:?uso: hmdm-deploy.sh <apk>}"
-: "${HMDM_URL:?}" "${HMDM_LOGIN:?}" "${HMDM_PASSWORD:?}" "${HMDM_APP_ID:?}" "${HMDM_CONFIG_ID:?}"
+PILOT="${HMDM_PILOT:-0}"
+: "${HMDM_URL:?}" "${HMDM_LOGIN:?}" "${HMDM_PASSWORD:?}" "${HMDM_APP_ID:?}"
+[ "$PILOT" = "1" ] || : "${HMDM_CONFIG_ID:?}"
 
 json() { python3 -c "import sys,json; d=json.load(sys.stdin); $1"; }
 
@@ -55,6 +60,15 @@ find_version() {
     | json "print(next((str(v['id']) for v in d['data'] if v['version']=='$VERSION'), ''))"
 }
 
+# Piloto: links do app com action=1 antes de criar a versão. Depois de criar,
+# nenhum deles pode ter passado a apontar para a versão nova (auto-update de
+# config faria isso) — se passar, falha alto para alguém desfazer no painel.
+if [ "$PILOT" = "1" ]; then
+  CONFIGS_BEFORE=$(api GET "/rest/private/applications/configurations/$HMDM_APP_ID" \
+    | json 'print(" ".join(sorted("%s:%s" % (c["configurationId"], c.get("currentVersionText")) for c in d["data"] if c.get("action")==1)))')
+  echo "Piloto — configs instalando o app hoje: $CONFIGS_BEFORE"
+fi
+
 VERSION_ID=$(find_version)
 if [ -z "$VERSION_ID" ]; then
   api PUT /rest/private/applications/versions -H 'Content-Type: application/json' \
@@ -73,6 +87,17 @@ else
     echo "::warning::$VERSION ($VERSION_CODE) é mais antiga que a versão $NEWEST já publicada — não religo para não fazer downgrade."
     exit 0
   fi
+fi
+
+if [ "$PILOT" = "1" ]; then
+  LINKED_ANY=$(api GET "/rest/private/applications/version/$VERSION_ID/configurations" \
+    | json 'print(" ".join(str(c["configurationId"]) for c in d["data"] if c.get("action")==1))')
+  if [ -n "$LINKED_ANY" ]; then
+    echo "::error::Piloto: a versão $VERSION ficou ligada às configs [$LINKED_ANY] (auto-update?). Desfaça no painel." >&2
+    exit 1
+  fi
+  echo "OK (piloto): versão $VERSION cadastrada (id $VERSION_ID), sem configuração. Libere por aparelho no painel."
+  exit 0
 fi
 
 # Liga a versão SÓ à configuração alvo. notify=true dispara o push para os
