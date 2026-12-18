@@ -27,6 +27,12 @@ class TagFilterEngine(private val context: Context) {
         val l1PatternsCsv: String,
         val l2Enabled: Boolean,
         val l2WindowMs: Long,
+        // Tags sem consolidação (ex.: estacas de cerca): EPCs que batem com
+        // estes padrões (mesmo formato da Camada 1) entram sempre — mesmo fora
+        // da lista da Camada 1 — e pulam a Camada 2: saem na hora, no máximo
+        // 1 leitura por EPC a cada fenceMinIntervalMs (0 = todas). Vazio = nenhuma.
+        val fencePatternsCsv: String = "",
+        val fenceMinIntervalMs: Long = 1_000L,
     )
 
     private data class OpenEntry(val firstSeenMs: Long, @Volatile var best: TagRecord)
@@ -38,6 +44,9 @@ class TagFilterEngine(private val context: Context) {
 
     private val openEntries = ConcurrentHashMap<String, OpenEntry>()
     private val dirtyEpcs   = ConcurrentHashMap.newKeySet<String>()
+    // Hora (androidTs) da última leitura sem consolidação que saiu, por EPC. Só RAM:
+    // num restart perde-se só o limite — no máximo 1 leitura extra por tag.
+    private val fenceLastTs = ConcurrentHashMap<String, Long>()
 
     // Contador só pra UI (indicador "ao vivo" enquanto a Camada 2 segura as
     // tags em RAM esperando a janela expirar). Sobe só quando um EPC abre uma
@@ -64,6 +73,7 @@ class TagFilterEngine(private val context: Context) {
         config = cfg
         openEntries.clear()
         dirtyEpcs.clear()
+        fenceLastTs.clear()
         newEntriesSeen.set(0)
         if (cfg.l2Enabled) {
             try {
@@ -93,6 +103,15 @@ class TagFilterEngine(private val context: Context) {
 
         val passThrough = ArrayList<TagRecord>(tags.size)
         for (tag in tags) {
+            if (cfg.fencePatternsCsv.isNotBlank() && EpcFamilyMatcher.isAllowed(tag.epc, cfg.fencePatternsCsv)) {
+                if (fenceAllows(tag, cfg.fenceMinIntervalMs)) {
+                    passThrough.add(tag)
+                    // Conta no "ao vivo" da tela: com a Camada 2 ligada a tela
+                    // mostra newEntriesSeen, e sem isto estas tags não apareceriam.
+                    newEntriesSeen.incrementAndGet()
+                }
+                continue
+            }
             if (cfg.l1Enabled && !EpcFamilyMatcher.isAllowed(tag.epc, cfg.l1PatternsCsv)) continue
             if (!cfg.l2Enabled) {
                 passThrough.add(tag)
@@ -101,6 +120,18 @@ class TagFilterEngine(private val context: Context) {
             absorb(tag)
         }
         return passThrough
+    }
+
+    private fun fenceAllows(tag: TagRecord, minIntervalMs: Long): Boolean {
+        var ok = false
+        fenceLastTs.compute(tag.epc) { _, last ->
+            // ts < last: relógio do aparelho voltou — aceita e recomeça daqui.
+            if (last == null || tag.androidTs < last || tag.androidTs - last >= minIntervalMs) {
+                ok = true
+                tag.androidTs
+            } else last
+        }
+        return ok
     }
 
     private fun absorb(tag: TagRecord) {
@@ -161,7 +192,8 @@ class TagFilterEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.e(TAG, "Filter: falha ao remover estado expirado", e)
         }
-        return results
+        // Em ordem de hora da leitura (o mapa devolve em ordem de hash).
+        return results.sortedBy { it.androidTs }
     }
 
     /**
@@ -172,7 +204,7 @@ class TagFilterEngine(private val context: Context) {
     fun flushAllNow(): List<TagRecord> {
         if (openEntries.isEmpty()) return emptyList()
         val epcs = openEntries.keys.toList()
-        val results = epcs.mapNotNull { openEntries[it]?.best }
+        val results = epcs.mapNotNull { openEntries[it]?.best }.sortedBy { it.androidTs }
         openEntries.clear()
         dirtyEpcs.clear()
         try {

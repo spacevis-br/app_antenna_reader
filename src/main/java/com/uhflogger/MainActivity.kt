@@ -38,6 +38,8 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.uhflogger.smartbox.ble.SmartboxTelemetry
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.uhflogger.SettingsManager
 import com.uhflogger.SettingsActivity
 import com.uhflogger.drive.DriveHelper
@@ -117,13 +119,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    // 12.345 sempre (aparelho em inglês mostraria 12,345). Só usado na thread principal.
+    private val ptBrInt = java.text.NumberFormat.getIntegerInstance(java.util.Locale("pt", "BR"))
+
     private val tagCountUpdater = object : Runnable {
         override fun run() {
-            val service = readerService
-            val count = service?.displayTagCount() ?: 0
-            binding.tvTagCount.text = "%,d".format(count)
-            binding.tvTagCountLabel.text =
-                if (service?.isFilterActive() == true) "TAGS FILTRADAS" else "TAGS CAPTURADAS"
+            // trato = DailyTagCount (zera no Iniciar e na virada do dia);
+            // smartbox = leituras novas gravadas no banco desde a meia-noite.
+            // Smartbox só com a coleta automática ligada.
+            binding.tvTagCount.text = ptBrInt.format(DailyTagCount.get(this@MainActivity))
+            val smartboxOn = com.uhflogger.smartbox.SmartboxPrefs.isAutoEnabled(this@MainActivity)
+            binding.rowSmartboxToday.visibility = if (smartboxOn) android.view.View.VISIBLE else android.view.View.GONE
+            if (smartboxOn) {
+                val repo = com.uhflogger.smartbox.data.RoomSmartboxRepository.get(applicationContext)
+                lifecycleScope.launch {
+                    val n = withContext(Dispatchers.IO) { repo.countReceivedSince(DailyTagCount.startOfToday()) }
+                    binding.tvSmartboxToday.text = ptBrInt.format(n)
+                }
+            }
             uiHandler.postDelayed(this, 1000L)
         }
     }
@@ -481,6 +494,10 @@ class MainActivity : AppCompatActivity() {
     private fun onStartClicked() {
         val deviceName = binding.spinnerDevices.tag?.toString()
             ?: run { toast("Nenhum dispositivo selecionado"); return }
+
+        // "Trato hoje" começa do 0 a cada Iniciar. Aqui e não no startCapture():
+        // retomada e reconexão automáticas passam por lá e não podem zerar.
+        DailyTagCount.reset(this)
 
         // Desabilita já aqui, otimisticamente — a conexão (principalmente BT)
         // pode levar vários segundos, e o botão continuava clicável nesse meio

@@ -115,6 +115,10 @@ interface SmartboxDao {
     @Query("SELECT COUNT(*) FROM smartbox_reading WHERE state = 0 AND farm_id = :farmId")
     fun countPending(farmId: Long): Int
 
+    /** Leituras novas que o app recebeu desde :since (contador "hoje" da tela inicial). */
+    @Query("SELECT COUNT(*) FROM smartbox_reading WHERE received_at >= :since")
+    fun countReceivedSince(since: Long): Int
+
     /** Nunca apaga pendente (state 0) nem recusada (2). */
     @Query("DELETE FROM smartbox_reading WHERE state = 1 AND COALESCE(sent_at, received_at) < :before")
     fun deleteSentBefore(before: Long)
@@ -198,6 +202,10 @@ class RoomSmartboxRepository(private val db: SmartboxDatabase) : SmartboxReposit
     override fun countPendingOtherFarms(farmId: Long): Int = dao.countPendingOtherFarms(farmId)
 
     override fun countPending(farmId: Long): Int = dao.countPending(farmId)
+
+    // ponytail: fora da interface, só a tela inicial usa. Enviadas só são
+    // apagadas depois de SENT_RETENTION_MS (7 dias): "desde a meia-noite" é exato.
+    fun countReceivedSince(since: Long): Int = dao.countReceivedSince(since)
 
     override fun cleanupSent(now: Long) = dao.deleteSentBefore(now - SmartboxRepository.SENT_RETENTION_MS)
 

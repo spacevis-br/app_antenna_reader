@@ -38,6 +38,7 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
 import com.uhflogger.CsvExporter
+import com.uhflogger.DailyTagCount
 import com.uhflogger.MainActivity
 import com.uhflogger.SettingsManager
 import com.uhflogger.decoder.ProtocolDecoder
@@ -111,6 +112,19 @@ class UHFReaderService : Service(), SensorEventListener {
     @Volatile private var currentLocationProviderLabel: String = "" // "GNSS" ou "NETWORK"
     private var accelerometerData = FloatArray(3)
     private var magnetometerData  = FloatArray(3)
+    // Rumo por giroscópio ancorado no GNSS (ImuHeading). O objeto NÃO é
+    // thread-safe: só é tocado na locationSensorThread (sensores, fixes e o
+    // reset postado lá). A thread de RFID lê só as cópias @Volatile abaixo.
+    private val imuHeading = ImuHeading()
+    private var gravityData: FloatArray? = null   // null = aparelho sem TYPE_GRAVITY, usa acelerômetro
+    @Volatile private var currentImuBearing: Float = Float.NaN   // NaN = IMU ainda sem âncora
+    @Volatile private var imuDiscardsGnss: Boolean = false       // GNSS rápido descartado agora (salto ou ré)
+
+    /** Copia o estado da IMU pros campos lidos pela thread de RFID. Só na locationSensorThread. */
+    private fun publishImu() {
+        currentImuBearing = imuHeading.heading()?.toFloat() ?: Float.NaN
+        imuDiscardsGnss = imuHeading.gnssRejected || imuHeading.reverse
+    }
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -141,7 +155,19 @@ class UHFReaderService : Service(), SensorEventListener {
                     "age=${System.currentTimeMillis() - location.time}ms " +
                     "aceito=$accepted" +
                     (if (!accepted) " (motivo: degradou demais fix bom, provider pior, fix velho, ou acima do teto absoluto em movimento)" else ""))
-            if (accepted) applyLocation(location)
+            if (accepted) {
+                applyLocation(location)
+                // Só fix GNSS de verdade e com Doppler — NETWORK e o cache de
+                // getLastKnownLocation não servem de âncora.
+                if (location.provider == LocationManager.GPS_PROVIDER && location.hasSpeed()) {
+                    imuHeading.onFix(
+                        android.os.SystemClock.elapsedRealtimeNanos() / 1e9,
+                        location.latitude, location.longitude, location.speed.toDouble(),
+                        if (location.hasBearing()) location.bearing.toDouble() else null,
+                        bearingSourceIsGnss)
+                    publishImu()
+                }
+            }
         }
         override fun onProviderEnabled(provider: String)  {
             Log.i(TAG, "LOCATION_PROVIDER_ENABLED: $provider")
@@ -259,6 +285,22 @@ class UHFReaderService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
+            Sensor.TYPE_GRAVITY -> { gravityData = event.values.clone(); return }
+            Sensor.TYPE_GYROSCOPE -> {
+                // Giro em torno da vertical = ω·ĝ (funciona com o celular em
+                // qualquer posição). A gravidade do sensor aponta pra CIMA e o
+                // giro positivo é anti-horário visto de cima → bearing = −(ω·ĝ).
+                // Relógio de chegada (elapsedRealtime) em vez de event.timestamp —
+                // mesmo relógio dos fixes; em alguns aparelhos event.timestamp tem outra base.
+                val g = gravityData ?: accelerometerData
+                val n = Math.sqrt((g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).toDouble())
+                if (n < 1.0) return
+                val w = event.values
+                val rate = -Math.toDegrees((w[0] * g[0] + w[1] * g[1] + w[2] * g[2]) / n)
+                imuHeading.onYawRate(rate, android.os.SystemClock.elapsedRealtimeNanos() / 1e9)
+                publishImu()
+                return
+            }
             Sensor.TYPE_ACCELEROMETER  -> accelerometerData = event.values.clone()
             Sensor.TYPE_MAGNETIC_FIELD -> magnetometerData  = event.values.clone()
         }
@@ -365,6 +407,13 @@ class UHFReaderService : Service(), SensorEventListener {
             sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)?.let {
                 sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
             }
+            // IMU ancorada: giro + gravidade a ~50 Hz.
+            sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+                sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            } ?: Log.w(TAG, "IMU: aparelho sem giroscópio — rumo por IMU indisponível")
+            sm.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let {
+                sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+            }
         }
     }
 
@@ -383,12 +432,19 @@ class UHFReaderService : Service(), SensorEventListener {
     fun getCurrentLatitude()  = currentLocation?.let { "%.6f".format(java.util.Locale.US, it.latitude) }  ?: ""
     fun getCurrentLongitude() = currentLocation?.let { "%.6f".format(java.util.Locale.US, it.longitude) } ?: ""
 
-    /** Bearing híbrido: GNSS quando em movimento (histerese em onLocationChanged
-     *  decide isso), fusão de sensores caso contrário — ou se o GNSS não tiver
-     *  valor válido ainda mesmo com bearingSourceIsGnss=true (defensivo). */
+    /** Rumo da frente do veículo. Rápido (histerese em applyLocation): GNSS, salvo
+     *  quando a IMU o descartou (salto do GNSS ou ré). Devagar/parado: IMU
+     *  (giroscópio ancorado). Sem âncora ainda ou sem giroscópio: magnetômetro.
+     *  Roda na thread de RFID — só lê campos @Volatile, nunca a imuHeading. */
     fun getCurrentBearing(): String {
-        val value = if (bearingSourceIsGnss && !currentGnssBearing.isNaN()) currentGnssBearing
-        else currentSensorBearing
+        val imu = currentImuBearing
+        val gnssFast = bearingSourceIsGnss && !currentGnssBearing.isNaN()
+        val value = when {
+            gnssFast && !imu.isNaN() && imuDiscardsGnss -> imu
+            gnssFast -> currentGnssBearing
+            !imu.isNaN() -> imu
+            else -> currentSensorBearing
+        }
         return if (!value.isNaN()) "%.1f".format(java.util.Locale.US, value) else ""
     }
 
@@ -748,6 +804,7 @@ class UHFReaderService : Service(), SensorEventListener {
         startLocationAndSensors()
 
         if (!resuming) {
+            locationSensorHandler?.post { imuHeading.reset(); publishImu() }
             captureSessionStartedAt = 0L
             totalCount.set(0)
             tagsSinceLastSave.set(0)
@@ -771,6 +828,8 @@ class UHFReaderService : Service(), SensorEventListener {
                     l1PatternsCsv = filterL1Patterns,
                     l2Enabled = filterL2Enabled,
                     l2WindowMs = filterL2WindowMs,
+                    fencePatternsCsv = SettingsManager.getFilterFencePatterns(ctx),
+                    fenceMinIntervalMs = SettingsManager.getFilterFenceIntervalS(ctx) * 1_000L,
                 )
             )
 
@@ -1153,22 +1212,6 @@ class UHFReaderService : Service(), SensorEventListener {
     fun tagCount()   : Int     = totalCount.get()
     fun flushTags(): List<TagRecord> = emptyList()
 
-    // Indicador ao vivo pra UI (MainActivity), separado de tagCount()/totalCount
-    // porque este último precisa continuar sendo a contagem REAL de linhas
-    // gravadas no CSV (usado no toast do Stop, notificação, checagem de
-    // "sessão sem tags" em drainAndFinalize). Com a Camada 2 ativa, totalCount
-    // só sobe quando a janela expira (até ~30min depois da leitura), o que
-    // deixa o contador da tela parado por muito tempo mesmo com a antena lendo
-    // — displayTagCount() usa TagFilterEngine.newEntriesSeen() nesse caso, que
-    // sobe assim que uma tag NOVA é aceita pela Camada 1/2, sem esperar a
-    // janela fechar. Sem Camada 2 (filtro off, ou só Camada 1), writeTagsNow()
-    // já escreve na hora, então totalCount já é "ao vivo" por conta própria.
-    fun displayTagCount(): Int =
-        if (filterEnabled && filterL2Enabled) tagFilterEngine?.newEntriesSeen() ?: 0
-        else totalCount.get()
-
-    fun isFilterActive(): Boolean = filterEnabled
-
     // =========================================================================
     // Jietong capture (USB only)
     // =========================================================================
@@ -1187,8 +1230,7 @@ class UHFReaderService : Service(), SensorEventListener {
                     val prov  = getCurrentLocationProvider()
                     val rawTags = jietongDecoder.feed(data, lat, lon, brg, spd, locTs, prov)
                     if (rawTags.isNotEmpty()) {
-                        val tags = tagFilterEngine?.process(rawTags) ?: rawTags
-                        if (tags.isNotEmpty()) writeTagsNow(tags)
+                        acceptTags(rawTags)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Jietong onNewData: erro ao processar frame — descartado, leitura CONTINUA: ${e.message}", e)
@@ -1416,8 +1458,7 @@ class UHFReaderService : Service(), SensorEventListener {
             locationProvider  = getCurrentLocationProvider(),
         )
         val raw = listOf(record)
-        val tags = tagFilterEngine?.process(raw) ?: raw
-        if (tags.isNotEmpty()) writeTagsNow(tags)
+        acceptTags(raw)
     }
 
     /**
@@ -1577,8 +1618,7 @@ class UHFReaderService : Service(), SensorEventListener {
                 winnixStartTemp = ""
                 processedTags[0] = processedTags[0].copy(temperature = temp)
             }
-            val tags = tagFilterEngine?.process(processedTags) ?: processedTags
-            if (tags.isNotEmpty()) writeTagsNow(tags)
+            acceptTags(processedTags)
         }
     }
 
@@ -2187,6 +2227,24 @@ class UHFReaderService : Service(), SensorEventListener {
         if (expired.isEmpty()) return
         Log.i(TAG, "Filter L2: ${expired.size} EPC(s) expiraram — gravando")
         writeTagsNow(expired)
+    }
+
+    /**
+     * Tags recém-lidas (Jietong/Winnix/RoyalRay): filtro, escrita e o contador
+     * "trato hoje" da tela (DailyTagCount). Com a Camada 2, conta cada tag
+     * nova na janela (+ as sem consolidação que passaram) via newEntriesSeen —
+     * sobe na hora, sem esperar a janela fechar (até 10-30 min). Sem ela, cada
+     * linha que vai pro CSV. Não usa totalCount: esse continua sendo a contagem
+     * REAL de linhas gravadas da sessão (toast do Stop, notificação, "sessão sem
+     * tags" em drainAndFinalize), e só sobe quando a janela da Camada 2 expira.
+     */
+    private fun acceptTags(raw: List<TagRecord>) {
+        val engine = tagFilterEngine
+        val before = engine?.newEntriesSeen() ?: 0
+        val tags = engine?.process(raw) ?: raw
+        val got = if (filterEnabled && filterL2Enabled) (engine?.newEntriesSeen() ?: 0) - before else tags.size
+        DailyTagCount.add(this, got)   // got <= 0 (ex.: reset no meio) é ignorado lá
+        if (tags.isNotEmpty()) writeTagsNow(tags)
     }
 
     /**

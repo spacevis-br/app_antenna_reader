@@ -100,8 +100,8 @@ android {
         // offset 100 deixa o primeiro build de CI acima do 14 já em campo.
         // Local continua 14: build de máquina não é para distribuir.
         def ciBuildNumber = System.getenv('GITHUB_RUN_NUMBER')?.toInteger()
-        versionCode ciBuildNumber ? 100 + ciBuildNumber : 14
-        versionName "1.7.0" + (ciBuildNumber ? "-b${ciBuildNumber}" : "")
+        versionCode ciBuildNumber ? 100 + ciBuildNumber : 15
+        versionName "1.8.0" + (ciBuildNumber ? "-b${ciBuildNumber}" : "")
 
         buildConfigField "String", "SMARTBOX_BLE_KEY", "\"${smartboxKey}\""
     }
@@ -170,6 +170,12 @@ android {
             buildConfigField "String", "MIXPANEL_TOKEN",
                 '"d05f0d7bd6ebdaf85ad1cd0372fbe372"'
         }
+    }
+
+    // Testes de JVM: android.util.Log etc. devolvem padrão em vez de lançar —
+    // o TagFilterEngineTest roda o motor real, que loga quando o Room falta.
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     compileOptions {

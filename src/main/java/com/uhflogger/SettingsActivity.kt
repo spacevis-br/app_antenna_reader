@@ -41,12 +41,37 @@ class SettingsActivity : AppCompatActivity() {
         scroll.addView(root)
         setContentView(Brand.withTopBar(this, scroll))
 
+        // --- ANTENA -----------------------------------------------------
+        buildSectionLabel(root, "ANTENA")
+
+        val currentType  = SettingsManager.getAntennaType(this)
+        val antennaLabel = SettingsManager.antennaTypeLabel(currentType)
+        buildRow(root, "Tipo de antena", antennaLabel, ROW_ANTENNA_TYPE) {
+            showAntennaTypeDialog(root)
+        }
+
+        // Seção Winnix — visível apenas quando Winnix estiver selecionado
+        winnixSection = buildWinnixSection()
+        root.addView(winnixSection)
+        // Seção RoyalRay — idem
+        royalraySection = buildRoyalraySection()
+        root.addView(royalraySection)
+        updateAntennaSections(currentType)
+
+        // --- FILTRO -------------------------------------------------------
+        // Logo depois da antena: define o que vai pro CSV.
+        root.addView(spacer(16))
+        buildSectionLabel(root, "FILTRO DE TAGS")
+        filterContainer = buildFilterContainer()
+        root.addView(filterContainer)
+
         // --- AUTO-SAVE --------------------------------------------------
-        buildSectionLabel(root, "AUTO-SAVE")
+        root.addView(spacer(16))
+        buildSectionLabel(root, "SALVAR ARQUIVO AUTOMATICAMENTE")
         buildRow(root, "Por quantidade de tags",
             "A cada ${SettingsManager.getAutoSaveTags(this)} tags",
             ROW_TAGS) {
-            showNumberDialog("Auto-save por quantidade",
+            showNumberDialog("Salvar por quantidade de tags",
                 "Entre 1.000 e 100.000 tags",
                 SettingsManager.getAutoSaveTags(this).toString(),
                 1_000, 100_000) { v ->
@@ -58,7 +83,7 @@ class SettingsActivity : AppCompatActivity() {
         buildRow(root, "Por tempo",
             "A cada ${SettingsManager.getAutoSaveMinutes(this)} min",
             ROW_MINUTES) {
-            showNumberDialog("Auto-save por tempo",
+            showNumberDialog("Salvar por tempo",
                 "Entre 1 e 1440 minutos (1440 = 24h)",
                 SettingsManager.getAutoSaveMinutes(this).toString(),
                 1, 1440) { v ->
@@ -77,54 +102,22 @@ class SettingsActivity : AppCompatActivity() {
             showLocationDialog(root)
         }
 
-        // --- ANTENA -----------------------------------------------------
-        root.addView(spacer(16))
-        buildSectionLabel(root, "ANTENA")
-
-        val currentType  = SettingsManager.getAntennaType(this)
-        val antennaLabel = SettingsManager.antennaTypeLabel(currentType)
-        buildRow(root, "Tipo de antena", antennaLabel, ROW_ANTENNA_TYPE) {
-            showAntennaTypeDialog(root)
-        }
-
-        // Seção Winnix — visível apenas quando Winnix estiver selecionado
-        winnixSection = buildWinnixSection()
-        root.addView(winnixSection)
-        // Seção RoyalRay — idem
-        royalraySection = buildRoyalraySection()
-        root.addView(royalraySection)
-        updateAntennaSections(currentType)
-
-        // --- FILTRO -------------------------------------------------------
-        // Reduz o volume salvo/enviado antes mesmo dos dados chegarem no CSV
-        // — por isso vem logo após a configuração de captura, antes do Drive
-        // e do servidor SpaceVis (que só enxergam o CSV já filtrado).
-        root.addView(spacer(16))
-        buildSectionLabel(root, "FILTRO DE TAGS")
-        filterContainer = buildFilterContainer()
-        root.addView(filterContainer)
-
-        // --- RESTAURAR --------------------------------------------------
-        root.addView(spacer(24))
-        // --- GOOGLE DRIVE SYNC -----------------------------------------
-        root.addView(spacer(16))
-        buildSectionLabel(root, "GOOGLE DRIVE SYNC")
-
-        val driveAccount = com.uhflogger.drive.DriveHelper.getSignedInAccount(this)
-        val driveStatus  = if (driveAccount != null) driveAccount.email ?: "Conectado" else "Não conectado"
-        buildRow(root, "Conta Google", driveStatus, ROW_DRIVE_ACCOUNT) {
-            startActivity(android.content.Intent(this,
-                com.uhflogger.drive.GoogleSignInActivity::class.java))
-        }
-
         // --- SERVIDOR SPACEVIS -----------------------------------------
         // Destino ADICIONAL ao Drive, não substituto: o aparelho pode enviar
         // pros dois, pra um só, ou pra nenhum.
         root.addView(spacer(16))
-        buildSectionLabel(root, "SERVIDOR SPACEVIS")
-        buildRow(root, "Envio ao servidor", backendStatusLabel(), ROW_BACKEND) {
+        buildSectionLabel(root, "ENVIO DOS DADOS")
+        buildRow(root, "Servidor SpaceVis", backendStatusLabel(), ROW_BACKEND) {
             startActivity(android.content.Intent(this,
                 com.uhflogger.backend.BackendSettingsActivity::class.java))
+        }
+
+        // --- GOOGLE DRIVE SYNC -----------------------------------------
+        val driveAccount = com.uhflogger.drive.DriveHelper.getSignedInAccount(this)
+        val driveStatus  = if (driveAccount != null) driveAccount.email ?: "Conectado" else "Não conectado"
+        buildRow(root, "Google Drive", driveStatus, ROW_DRIVE_ACCOUNT) {
+            startActivity(android.content.Intent(this,
+                com.uhflogger.drive.GoogleSignInActivity::class.java))
         }
 
         // --- SMARTBOX (técnico) ------------------------------------------
@@ -157,6 +150,7 @@ class SettingsActivity : AppCompatActivity() {
             toast("Salvo")
         }
 
+        root.addView(spacer(24))
         buildRestoreButton(root)
     }
 
@@ -395,7 +389,7 @@ class SettingsActivity : AppCompatActivity() {
         configLayout.addView(l1Field)
         buildInlineTextField(
             l1Field,
-            "Padrões de EPC — Ex.: 0000100000000XXX,0076000000004XXX ('X' = qualquer dígito). Vazio = aceita tudo.",
+            "Padrões aceitos, separados por vírgula. X = qualquer dígito. Vazio = aceita tudo.",
             SettingsManager.getFilterL1Patterns(this)
         ) { v -> SettingsManager.setFilterL1Patterns(this, v); toast("Salvo") }
 
@@ -418,18 +412,33 @@ class SettingsActivity : AppCompatActivity() {
             min = 1, max = 1440,
             validate = { v ->
                 val sweep = SettingsManager.getFilterL2SweepMin(this)
-                if (v <= sweep) "A janela deve ser maior que o sweep ($sweep min)" else null
+                if (v <= sweep) "A janela deve ser maior que o intervalo de gravação ($sweep min)" else null
             }
         ) { v -> SettingsManager.setFilterL2WindowMin(this, v) }
         buildInlineNumberField(
-            l2Field, "Intervalo de sweep (min)",
+            l2Field, "Gravar tags consolidadas a cada (min)",
             getCurrent = { SettingsManager.getFilterL2SweepMin(this) },
             min = 1, max = 1440,
             validate = { v ->
                 val window = SettingsManager.getFilterL2WindowMin(this)
-                if (v >= window) "O sweep deve ser menor que a janela ($window min)" else null
+                if (v >= window) "O intervalo de gravação deve ser menor que a janela ($window min)" else null
             }
         ) { v -> SettingsManager.setFilterL2SweepMin(this, v) }
+
+        configLayout.addView(spacer(4))
+
+        // Tags sem consolidação — entram sempre e pulam a Camada 2 (ver TagFilterEngine)
+        buildInlineTextField(
+            configLayout,
+            "Tags sem consolidação — padrões que entram direto, sem passar pelas camadas 1 e 2. Vazio = nenhuma.",
+            SettingsManager.getFilterFencePatterns(this)
+        ) { v -> SettingsManager.setFilterFencePatterns(this, v); toast("Salvo") }
+        buildInlineNumberField(
+            configLayout, "Tags sem consolidação — no máximo 1 leitura por tag a cada (s). 0 = todas.",
+            getCurrent = { SettingsManager.getFilterFenceIntervalS(this) },
+            min = 0, max = 3600,
+            validate = { null }
+        ) { v -> SettingsManager.setFilterFenceIntervalS(this, v) }
 
         return container
     }
@@ -714,6 +723,10 @@ class SettingsActivity : AppCompatActivity() {
                             SettingsManager.DEFAULT_FILTER_L2_WINDOW_MIN)
                         SettingsManager.setFilterL2SweepMin(this@SettingsActivity,
                             SettingsManager.DEFAULT_FILTER_L2_SWEEP_MIN)
+                        SettingsManager.setFilterFencePatterns(this@SettingsActivity,
+                            SettingsManager.DEFAULT_FILTER_FENCE_PATTERNS)
+                        SettingsManager.setFilterFenceIntervalS(this@SettingsActivity,
+                            SettingsManager.DEFAULT_FILTER_FENCE_INTERVAL_S)
 
                         updateRowValue(parent, ROW_TAGS,
                             "A cada ${SettingsManager.DEFAULT_AUTO_SAVE_TAGS} tags")
@@ -914,6 +927,8 @@ class SettingsActivity : AppCompatActivity() {
         }
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT
+            setHorizontallyScrolling(false) // quebra linha e mantém o "OK" do teclado
+            maxLines  = 5
             setText(current)
             textSize  = 14f
             setTextColor(TEXT)
@@ -995,7 +1010,7 @@ class SettingsActivity : AppCompatActivity() {
                     }
                 }
             }
-            // Sem isso, o último campo focável da tela ("Intervalo de sweep")
+            // Sem isso, o último campo focável da tela ("Gravar tags consolidadas a cada")
             // não tem pra onde mover o foco ao apertar Enter, e o
             // setOnFocusChangeListener acima nunca dispara — só salvava se o
             // usuário tocasse manualmente num campo anterior depois.
