@@ -39,6 +39,8 @@ object SettingsManager {
     const val KEY_FILTER_L2_ENABLED       = "filter_l2_enabled"
     const val KEY_FILTER_L2_WINDOW_MIN    = "filter_l2_window_min"
     const val KEY_FILTER_L2_SWEEP_MIN     = "filter_l2_sweep_min"
+    const val KEY_FILTER_FENCE_PATTERNS   = "filter_fence_patterns"
+    const val KEY_FILTER_FENCE_INTERVAL_S = "filter_fence_interval_s"
 
     // Location mode values
     const val LOCATION_MODE_HYBRID        = "hybrid"
@@ -84,10 +86,14 @@ object SettingsManager {
     // com os padrões de EPC conhecidos das antenas em uso.
     const val DEFAULT_FILTER_ENABLED         = true
     const val DEFAULT_FILTER_L1_ENABLED      = true
-    const val DEFAULT_FILTER_L1_PATTERNS     = "00001000000XXXXX,0000000000000000000XXXXX,00760000000XXXXX"
+    const val DEFAULT_FILTER_L1_PATTERNS     = "0000100000XXXXXX,000000000000000000XXXXXX,0076000000XXXXXX"
     const val DEFAULT_FILTER_L2_ENABLED      = true
-    const val DEFAULT_FILTER_L2_WINDOW_MIN   = 30
+    const val DEFAULT_FILTER_L2_WINDOW_MIN   = 10
     const val DEFAULT_FILTER_L2_SWEEP_MIN    = 5
+    // Vazio de fábrica: 000000000000000000XXXXXX também é família de brinco de boi
+    // (ex.: Santa Martha). O padrão das estacas é configurado por aparelho.
+    const val DEFAULT_FILTER_FENCE_PATTERNS  = ""
+    const val DEFAULT_FILTER_FENCE_INTERVAL_S = 1
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -263,4 +269,20 @@ object SettingsManager {
 
     fun setFilterL2SweepMin(context: Context, value: Int) =
         prefs(context).edit().putInt(KEY_FILTER_L2_SWEEP_MIN, value).apply()
+
+    // Tags sem consolidação (ex.: estacas de cerca): padrões no formato da
+    // Camada 1. Entram sempre e pulam a Camada 2 (ver TagFilterEngine.Config).
+    // Vazio = nenhuma.
+    fun getFilterFencePatterns(context: Context): String =
+        prefs(context).getString(KEY_FILTER_FENCE_PATTERNS, DEFAULT_FILTER_FENCE_PATTERNS) ?: DEFAULT_FILTER_FENCE_PATTERNS
+
+    fun setFilterFencePatterns(context: Context, value: String) =
+        prefs(context).edit().putString(KEY_FILTER_FENCE_PATTERNS, value).apply()
+
+    // No máximo 1 leitura por tag sem consolidação a cada N segundos (0 = todas).
+    fun getFilterFenceIntervalS(context: Context): Int =
+        prefs(context).getInt(KEY_FILTER_FENCE_INTERVAL_S, DEFAULT_FILTER_FENCE_INTERVAL_S)
+
+    fun setFilterFenceIntervalS(context: Context, value: Int) =
+        prefs(context).edit().putInt(KEY_FILTER_FENCE_INTERVAL_S, value).apply()
 }

@@ -7,6 +7,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      pilot:
+        description: 'Piloto: cadastra a versão no MDM sem liberar pra config nenhuma e não troca o latest do bucket'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -105,7 +110,10 @@ jobs:
         run: |
           NAME="${{ steps.apk.outputs.name }}"
           gcloud storage cp "$NAME" "$NAME.sha256" "$BUCKET/prd/"
-          gcloud storage cp "$NAME" "$BUCKET/prd/uhflogger-prd-latest.apk"
+          # Piloto não vira o "latest": quem baixa o APK atual continua no estável.
+          if [ "${{ inputs.pilot }}" != "true" ]; then
+            gcloud storage cp "$NAME" "$BUCKET/prd/uhflogger-prd-latest.apk"
+          fi
 
       # Atualiza os aparelhos: sobe o APK no Headwind (self-hosted) e liga a
       # versão nova à config `uhf-logger`. Os aparelhos recebem push e instalam
@@ -119,6 +127,7 @@ jobs:
           HMDM_CONFIG_ID: ${{ vars.HMDM_CONFIG_ID }}
           HMDM_LOGIN: ${{ secrets.HMDM_LOGIN }}
           HMDM_PASSWORD: ${{ secrets.HMDM_PASSWORD }}
+          HMDM_PILOT: ${{ inputs.pilot && '1' || '0' }}
         run: scripts/hmdm-deploy.sh "${{ steps.apk.outputs.name }}"
 
       - name: Summary
@@ -133,7 +142,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Notify Slack
-        if: ${{ vars.SLACK_ENABLED == 'true' }}
+        if: ${{ vars.SLACK_ENABLED == 'true' && !inputs.pilot }}
         uses: slackapi/slack-github-action@v2
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}

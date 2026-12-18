@@ -77,6 +77,8 @@ object ProductTelemetry {
         "filter_l2_enabled",
         "filter_l2_window_min",
         "filter_l2_sweep_min",
+        "filter_fence_patterns",
+        "filter_fence_interval_s",
         // backend_prefs / smartbox: nomes prefixados em [settingName].
         "backend.enabled",
         "smartbox.auto_collect_enabled",
